@@ -1,0 +1,32 @@
+# Build artifacts
+/rmm-agent
+/rmm-agent.exe
+/rmm-server
+/rmm-server.exe
+/dist/
+*.test
+/tmp/
+
+# Vendored upstream tool binaries — 814 MB, not ours to publish.
+# The key/release helpers in tools/ ARE part of the project, so re-include them.
+/tools/*
+!/tools/rmm-token.py
+!/tools/rmm-release.py
+!/tools/shelltest/
+
+# Keys and credentials must never be committed.
+*.priv
+*.pub
+/token_ed25519*
+/update_ed25519*
+/cloudflare
+/resend
+/reloop
+/proxies.txt
+/proxies.txt.bak-*
+/all_ips.txt
+/list_ips.txt
+
+# Editor / OS
+.DS_Store
+*.swp

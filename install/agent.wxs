@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  agent.wxs — WiX 4 source for the Windows fallback installer (Phase 3).
+
+  Build (on Windows or with WiX in a container):
+      wix build -d AgentExe=rmm-agent.exe -d Version=0.2.0 \
+                -d Server=https://rmm.example -d Token=... agent.wxs -o rmm-agent.msi
+
+  Every variable referenced as $(var.X) MUST be passed with -d X=...; WiX fails
+  the build otherwise. The set used below is: AgentExe, Version, Server, Token.
+
+  Why an MSI as well as the PowerShell cradle:
+    - MSIs are executed by msiexec.exe (Microsoft-signed), which is far less
+      likely to trip EDR than a script that downloads and unblocks a binary.
+    - Enterprise fleets deploy MSI via GPO/Intune; that IS the one-click path
+      for them.
+  SmartScreen caveat (verified 2026-12-06): SmartScreen evaluates "apps or app
+  installers", so an UNSIGNED MSI can still prompt on a fresh machine. The
+  cradle (install.ps1) remains the primary zero-prompt path; the MSI is the
+  EDR/managed-fleet path.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="RMM Agent"
+           Manufacturer="RMM"
+           Version="$(var.Version)"
+           UpgradeCode="7c9b2f2e-5f3a-4c47-9d1e-2a8b6c1f4d33"
+           Scope="perMachine">
+
+    <!-- Guard the preprocessor variables: a missing -d produces an obvious error
+         instead of silently emitting "-server (unset)" into the service args. -->
+    <?ifndef Server ?><?error Server must be defined (-d Server=https://...) ?><?endif?>
+    <?ifndef Token ?><?error Token must be defined (-d Token=...) ?><?endif?>
+    <?ifndef Version ?><?error Version must be defined (-d Version=x.y.z) ?><?endif?>
+    <?ifndef AgentExe ?><?error AgentExe must be defined (-d AgentExe=rmm-agent.exe) ?><?endif?>
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of the RMM agent is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- ProgramData state dir; agent.json and secrets live here. -->
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="RMMDataDir" Name="RMM" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="RMM Agent" />
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentGroupRef Id="AgentComponents" />
+    </Feature>
+
+    <ComponentGroup Id="AgentComponents" Directory="INSTALLFOLDER">
+      <Component Id="AgentExe" Guid="*">
+        <File Id="AgentExeFile" Source="$(var.AgentExe)" KeyPath="yes" />
+
+        <!-- Runs as a service so it starts at boot, before any user logs in.
+             No Run key: that is the indicator EDR flags as rogue RMM. -->
+        <ServiceInstall Id="AgentService"
+                        Name="rmm-agent"
+                        DisplayName="RMM Agent"
+                        Description="Endpoint management agent"
+                        Start="auto"
+                        Type="ownProcess"
+                        ErrorControl="normal"
+                        Arguments="-service run -server $(var.Server) -state &quot;[CommonAppDataFolder]RMM\agent.json&quot;">
+          <ServiceDependency Id="Tcpip" />
+        </ServiceInstall>
+        <ServiceControl Id="AgentServiceCtl"
+                        Name="rmm-agent"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+
+      <!-- Custom action: enroll with the token supplied at install time. -->
+      <Component Id="Enroll" Guid="*">
+        <RegistryValue Root="HKLM"
+                       Key="Software\RMM\Agent"
+                       Name="Enrolled"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <CustomAction Id="EnrollNow"
+                  FileRef="AgentExeFile"
+                  ExeCommand="-enroll-only -server $(var.Server) -token &quot;$(var.Token)&quot; -state &quot;[CommonAppDataFolder]RMM\agent.json&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <InstallExecuteSequence>
+      <!-- Create the state dir, enroll, then let the service start. -->
+      <Custom Action="EnrollNow" After="InstallFiles" Condition="NOT Installed" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

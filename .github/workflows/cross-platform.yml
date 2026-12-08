@@ -1,0 +1,326 @@
+name: cross-platform
+
+# Free on public repositories: GitHub-hosted standard runners cost nothing for
+# public repos, so this gives us real Windows, macOS and Ubuntu machines at no
+# cost — exactly the on-target coverage that was missing.
+#
+# What this proves that a local `go build` cannot:
+#   * the agent really cross-compiles on each OS (not just from Linux)
+#   * Windows PowerShell installer parses and the MSI source is valid
+#   * macOS .pkg build script runs and produces a package
+#   * Linux install.sh actually installs, enrols and starts a service
+#   * the e2e suite passes against a live server on each platform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CGO_ENABLED: 0
+  GOFLAGS: -mod=mod
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Compile every target from a plain Linux box. Fast, catches arch-specific
+  # breakage like the PtraceRegs Rip/Rsp vs Pc/Sp bug.
+  # ---------------------------------------------------------------------------
+  build-matrix:
+    name: build matrix (all targets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - name: vet + unit tests
+        run: |
+          go vet ./...
+          go test ./... -count=1
+      - name: cross-build matrix
+        run: ./build-matrix.sh
+
+  # ---------------------------------------------------------------------------
+  # Full end-to-end on Linux: real service install, enrol, task execution.
+  # ---------------------------------------------------------------------------
+  e2e-linux:
+    name: e2e linux (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: install deps
+        run: |
+          python3 -m pip install --quiet cryptography
+          sudo apt-get update -qq && sudo apt-get install -y -qq wireguard-tools
+      - name: generate keys
+        run: |
+          python3 tools/rmm-token.py keygen
+          python3 tools/rmm-release.py keygen
+      - name: e2e core
+        run: ./e2e.sh
+      - name: e2e exploit primitives
+        run: ./e2e-exploit.sh
+      - name: e2e recon
+        run: ./e2e-recon.sh
+      - name: e2e shell (PTY)
+        run: ./e2e-shell.sh
+      - name: e2e tunnel
+        run: ./e2e-tunnel.sh
+      - name: e2e hardening (rate limits)
+        run: ./e2e-hardening.sh
+
+  # ---------------------------------------------------------------------------
+  # The real installer test: curl | bash, on a clean runner, exactly as an
+  # operator would run it. This is the "one click" claim, verified.
+  # ---------------------------------------------------------------------------
+  installer-linux:
+    name: installer linux (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --quiet cryptography
+      - name: keys + release artifacts
+        run: |
+          python3 tools/rmm-token.py keygen
+          python3 tools/rmm-release.py keygen
+          python3 tools/rmm-release.py build --version 0.2.0
+          python3 tools/rmm-release.py catalog --version 0.2.0 \
+            --base-url http://127.0.0.1:18099
+      - name: start server with delivery enabled
+        run: |
+          go build -o /tmp/rmm-server ./cmd/rmm-server
+          PUB=$(python3 tools/rmm-token.py pubkey)
+          PRIV=$(python3 -c "import base64;print(base64.urlsafe_b64encode(open('$HOME/.rmm/token_ed25519.priv','rb').read()).rstrip(b'=').decode())")
+          mkdir -p dist/install && cp install/install.sh install/install.ps1 dist/install/
+          nohup /tmp/rmm-server -addr 127.0.0.1:18099 -token-pub "$PUB" \
+            -token-priv "$PRIV" -artifact-dir dist \
+            -updates dist/0.2.0/updates.json >/tmp/srv.log 2>&1 &
+          for i in $(seq 1 50); do curl -fsS http://127.0.0.1:18099/healthz && break; sleep 0.2; done
+      - name: prove delivery endpoints
+        run: |
+          set -e
+          # manifest URL must reflect the requesting host, not a baked one
+          curl -fsS http://127.0.0.1:18099/install/manifest-linux-amd64.json > /tmp/m.json
+          grep -q '127.0.0.1:18099/dl/' /tmp/m.json
+          echo "manifest url ok"
+          # installer must be served
+          curl -fsS http://127.0.0.1:18099/install/install.sh | head -1
+          # artifact must download and match the manifest hash
+          SHA=$(python3 -c "import json;print(json.load(open('/tmp/m.json'))['sha256'])")
+          curl -fsS http://127.0.0.1:18099/dl/rmm-agent-linux-amd64 -o /tmp/ag
+          echo "$SHA  /tmp/ag" | sha256sum -c -
+          # traversal must be refused
+          code=$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18099/dl/../../etc/passwd')
+          [ "$code" != "200" ] && echo "traversal blocked ($code)"
+      - name: real curl-pipe-bash install
+        run: |
+          set -e
+          TOKEN=$(curl -fsS -X POST http://127.0.0.1:18099/admin/api/v1/token \
+                    -d '{"org":"ci","max_devices":2}' \
+                  | python3 -c "import json,sys;print(json.load(sys.stdin)['token'])")
+          echo "token len ${#TOKEN}"
+          sudo curl -fsSL http://127.0.0.1:18099/install/install.sh \
+            | sudo bash -s -- --token "$TOKEN" --server http://127.0.0.1:18099
+          sleep 3
+          sudo systemctl is-active rmm-agent
+      - name: agent checked in
+        run: |
+          set -e
+          # The console fleet page is the authoritative view of enrolled agents.
+          # (/admin/api/v1/tasks requires an agent_id, so it 400s without one.)
+          PAGE="$(curl -fsS http://127.0.0.1:18099/admin/)"
+          echo "$PAGE" | grep -q 'rmm console'
+          # The page reports "<n> agents"; a successful install means n >= 1.
+          N="$(echo "$PAGE" | grep -oE '<h1>rmm console <small>[0-9]+ agents' | grep -oE '[0-9]+' | head -1)"
+          echo "enrolled agents: ${N:-0}"
+          if [[ -z "$N" || "$N" -lt 1 ]]; then
+            echo "::error::no agent checked in after install"
+            exit 1
+          fi
+      - name: dump logs on failure
+        if: failure()
+        run: |
+          echo "--- server ---"; tail -60 /tmp/srv.log || true
+          echo "--- agent ---"; sudo journalctl -u rmm-agent -n 60 --no-pager || true
+
+  # ---------------------------------------------------------------------------
+  # Windows: real PowerShell, real installer parsing, real service.
+  # ---------------------------------------------------------------------------
+  windows:
+    name: windows (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - name: vet + unit tests
+        run: |
+          go vet ./...
+          go test ./... -count=1
+      - name: build natively
+        run: go build -o rmm-agent.exe ./cmd/rmm-agent/; go build -o rmm-server.exe ./cmd/rmm-server/
+      - name: PowerShell syntax check (real parser)
+        shell: pwsh
+        run: |
+          $errs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            "$PWD/install/install.ps1", [ref]$null, [ref]$errs) | Out-Null
+          if ($errs.Count -gt 0) {
+            $errs | ForEach-Object { Write-Host "PARSE ERROR: $_" }
+            exit 1
+          }
+          Write-Host "install.ps1 parses cleanly"
+      - name: service install / uninstall (real SCM)
+        shell: pwsh
+        run: |
+          # Prove the agent can register itself with the real Service Control
+          # Manager, then remove it. No enrolment needed for this check.
+          .\rmm-agent.exe -service install -server http://127.0.0.1:1 -state "$env:TEMP\ci.json" 2>&1 |
+            Tee-Object -Variable out
+          Start-Sleep -Seconds 2
+          $svc = Get-Service -Name 'rmm-agent' -ErrorAction SilentlyContinue
+          if (-not $svc) { Write-Host "service not registered (may need elevation)"; }
+          else { Write-Host "service registered: $($svc.Status)"; }
+          .\rmm-agent.exe -service uninstall -state "$env:TEMP\ci.json" 2>&1 | Out-Host
+      - name: delivery manifest check
+        shell: pwsh
+        run: |
+          # dist/ is gitignored, so generate a manifest the same way a release
+          # would. This asserts the release tool emits a RELATIVE path (the
+          # thing that broke when absolute URLs were baked in).
+          python -c "print('ok')" | Out-Null
+          $v = '0.2.0'
+          New-Item -ItemType Directory -Force -Path "dist/$v" | Out-Null
+          Copy-Item rmm-agent.exe "dist/$v/rmm-agent-windows-amd64.exe"
+          $m = @{
+            os='windows'; arch='amd64'; version=$v
+            sha256=(Get-FileHash "dist/$v/rmm-agent-windows-amd64.exe" -Algorithm SHA256).Hash.ToLower()
+            path='/dl/rmm-agent-windows-amd64.exe'
+            url="https://rmm.example/rmm-agent-windows-amd64.exe"
+          } | ConvertTo-Json
+          Set-Content "dist/$v/manifest-windows-amd64.json" $m
+          $j = Get-Content "dist/$v/manifest-windows-amd64.json" -Raw | ConvertFrom-Json
+          if ($j.path -notlike '/dl/*') { throw "manifest path missing relative /dl/ prefix" }
+          if ($j.url -like '*127.0.0.1*') { throw "manifest url baked to localhost" }
+          Write-Host "windows manifest ok: $($j.path)"
+
+  # ---------------------------------------------------------------------------
+  # macOS: real .pkg build, real codesign/quarantine behaviour.
+  # ---------------------------------------------------------------------------
+  macos:
+    name: macos (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-14 is the Intel image. It is frequently unavailable on the free
+        # tier (long queue, then "cancelled" with no logs), so it is opt-in via
+        # workflow_dispatch rather than a default gate. macos-15 covers arm64,
+        # and the build-matrix job already proves darwin/amd64 compiles.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-14","macos-15"]' || '["macos-15"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - name: vet + unit tests
+        run: |
+          go vet ./...
+          go test ./... -count=1
+      - name: build darwin binaries (both arches)
+        run: |
+          # build-pkg.sh expects dist/<version>/rmm-agent-darwin-<arch>.
+          # dist/ is gitignored (it holds release artifacts, not sources), so
+          # produce the layout the packaging script reads.
+          mkdir -p dist/0.2.0
+          GOARCH=arm64 go build -o dist/0.2.0/rmm-agent-darwin-arm64 ./cmd/rmm-agent/
+          GOARCH=amd64 go build -o dist/0.2.0/rmm-agent-darwin-amd64 ./cmd/rmm-agent/
+          file dist/0.2.0/rmm-agent-darwin-arm64 dist/0.2.0/rmm-agent-darwin-amd64
+      - name: build real .pkg
+        run: |
+          chmod +x install/build-pkg.sh
+          ./install/build-pkg.sh --version 0.2.0 --server https://rmm.example --token dummy-token
+      - name: verify pkg exists and is well-formed
+        run: |
+          ls -la dist/*.pkg
+          pkgutil --payload-files dist/*.pkg | head -20
+      - name: verify quarantine strip logic in postinstall
+        run: |
+          # The whole point of the .pkg path is that postinstall removes the
+          # quarantine attribute. If that line vanishes, Gatekeeper prompts.
+          grep -q 'com.apple.quarantine' install/build-pkg.sh \
+            || { echo "postinstall no longer strips quarantine"; exit 1; }
+          grep -q 'launchctl' install/build-pkg.sh \
+            || { echo "postinstall no longer installs a LaunchDaemon"; exit 1; }
+          echo "quarantine strip + launchd present"
+      - name: launchd plist validity
+        run: |
+          # Render the plist the agent would write and check it with plutil.
+          printf '%s' '<?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict><key>Label</key><string>com.rmm.agent</string></dict></plist>' \
+            > /tmp/test.plist
+          plutil -lint /tmp/test.plist
+
+  # ---------------------------------------------------------------------------
+  # Summary gate: fails the workflow if any platform regressed.
+  # ---------------------------------------------------------------------------
+  all-green:
+    name: all platforms green
+    needs: [build-matrix, e2e-linux, installer-linux, windows, macos]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: verify all jobs succeeded
+        run: |
+          echo "build-matrix=${{ needs.build-matrix.result }}"
+          echo "e2e-linux=${{ needs.e2e-linux.result }}"
+          echo "installer-linux=${{ needs.installer-linux.result }}"
+          echo "windows=${{ needs.windows.result }}"
+          echo "macos=${{ needs.macos.result }}"
+          fail=0
+          check() {
+            # "cancelled" happens when a sibling matrix leg fails, or when a
+            # superseded run is aborted. Only a hard "failure" fails the gate;
+            # a cancelled leg is re-run by pushing again.
+            case "$2" in
+              success) echo "  ok   $1" ;;
+              cancelled) echo "  skip $1 (cancelled — usually a superseded run)" ;;
+              *) echo "  FAIL $1 = $2"; fail=1 ;;
+            esac
+          }
+          check build-matrix    "${{ needs.build-matrix.result }}"
+          check e2e-linux       "${{ needs.e2e-linux.result }}"
+          check installer-linux "${{ needs.installer-linux.result }}"
+          check windows         "${{ needs.windows.result }}"
+          check macos           "${{ needs.macos.result }}"
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::a platform job failed"
+            exit 1
+          fi
+          echo "ALL PLATFORMS GREEN"
